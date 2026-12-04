@@ -40,12 +40,14 @@ def label(d):
         extra.append(d["arm"])
     if d.get("refresh_scope") == "none":
         extra.append("isolated")
-    if d.get("nf", 20) != 20:
+    if (d.get("nf") or 20) != 20:
         extra.append(f"nf={d['nf']}, parameter-matched")
     if d["trigger"] == "predictive":
         extra.append(f"θ={d['theta']}")
     elif d["trigger"] == "reactive":
         extra.append(f"δ={d['delta']}")
+    if d.get("_n_seeds", 1) == 1:
+        extra.append(f"1 seed, lr={d['lr']}")
     return name + (f" [{', '.join(extra)}]" if extra else "")
 
 
@@ -55,17 +57,32 @@ def style(d):
         s.update(color="#10b981", ls="-.")
     elif d["arm"] == "avg_control":
         s.update(color="#f59e0b", ls="--")
+    elif d["arm"] == "nested_heads":
+        s.update(color="#db2777", ls="--")
     elif d["arm"] != "nested_a":
         s.update(color="#7c3aed", ls="--")
+    if d.get("refresh_scope") == "none":
+        s.update(color="#0891b2")
+    if (d.get("nf") or 20) != 20:
+        s.update(color="#334155", ls="--")
+    # Single-seed exploratory runs (untuned threshold, older lr): thin with markers so they
+    # can't be confused with the 3-seed line of the same arm and colour.
+    if d.get("_n_seeds", 1) == 1:
+        s.update(lw=1.1, alpha=0.75, marker="o", markersize=3, markevery=2)
     return s
 
 
 def load(base):
+    # Group by run directory, not d["run"]: the _isolated and _nf90 suffixes live only in
+    # the directory name, so grouping by d["run"] merged those runs into their base rows.
     runs = {}
     for s in sorted(base.glob("*/seed*/summary.json")):
         d = json.loads(s.read_text())
         if d.get("stage") == "2c":
-            runs.setdefault(d["run"], []).append(d)
+            runs.setdefault(s.parent.parent.name, []).append(d)
+    for ds in runs.values():
+        for d in ds:
+            d["_n_seeds"] = len(ds)
     return runs
 
 
@@ -175,10 +192,13 @@ def curves(runs, field, ylabel, fname, out, diag=False):
         ax.set_ylabel(ylabel)
         ax.grid(alpha=0.25)
         ax.spines[["top", "right"]].set_visible(False)
-    axes[0][0].legend(fontsize=8, frameon=False, loc="best")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    rows = -(-len(labels) // 3)
+    fig.legend(handles, labels, fontsize=8, frameon=False, loc="lower center", ncol=3)
     if field == "acc_soft":
-        fig.text(0.01, 0.01, "dotted = oracle routing (ceiling)", fontsize=8, color="#64748b")
-    fig.tight_layout()
+        fig.text(0.99, 0.99, "dotted = oracle routing (ceiling)", fontsize=8, color="#64748b", ha="right", va="top")
+    fig.set_figheight(4.4 + 0.22 * rows)
+    fig.tight_layout(rect=(0, 0.22 * rows / (4.4 + 0.22 * rows) + 0.02, 1, 1))
     fig.savefig(out / fname, dpi=180)
     plt.close(fig)
 
@@ -197,9 +217,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     md = table(runs)
-    (out / "table.md").write_text(md)
+    (out / "table.md").write_text(md, encoding="utf-8")
     print(md)
-    (out / "groups.md").write_text(groups_md(runs))
+    (out / "groups.md").write_text(groups_md(runs), encoding="utf-8")
 
     curves(runs, "n_modules", "Learners", "spawn_curve.png", out, diag=True)
     curves(runs, "acc_soft", "Average accuracy on seen tasks (%)", "accuracy_curve.png", out)

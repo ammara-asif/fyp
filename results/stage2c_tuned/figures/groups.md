@@ -12,7 +12,7 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 5** (2): otter, worm
 - **Learner 6** (2): shrew, telephone
 
-## Predictive split (ours) [flat, θ=0.05] — disjoint, seed 0
+## Predictive split (ours) [flat, θ=0.05, 1 seed, lr=0.1] — disjoint, seed 0
 
 - **Learner 1** (44): apple, aquarium_fish, baby, bear, beaver, dolphin, hamster, house, keyboard, lamp, lawn_mower, lion, lizard, lobster, man, mountain, mouse, mushroom, oak_tree, orange, orchid, plain, poppy, porcupine, possum, rabbit, ray, rocket, seal, shrew, skunk, skyscraper, snail, snake, spider, streetcar, sunflower, sweet_pepper, table, tank, telephone, tractor, wardrobe, wolf
 - **Learner 2** (27): bed, beetle, bicycle, bottle, forest, girl, kangaroo, leopard, maple_tree, motorcycle, otter, pear, pickup_truck, pine_tree, plate, raccoon, rose, sea, shark, television, train, trout, tulip, turtle, whale, woman, worm
@@ -58,7 +58,7 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 19** (1): road
 - **Learner 20** (1): shrew
 
-## Predictive split (ours) [nested_2level, θ=0.05] — disjoint, seed 0
+## Predictive split (ours) [nested_2level, θ=0.05, 1 seed, lr=0.1] — disjoint, seed 0
 
 - **Learner 1** (31): apple, aquarium_fish, baby, bear, beaver, elephant, forest, lawn_mower, mouse, palm_tree, pine_tree, plate, porcupine, rabbit, rocket, snail, streetcar, sunflower, sweet_pepper, table, tank, telephone, television, tiger, tractor, train, trout, turtle, whale, wolf, worm
 - **Learner 2** (19): beetle, fox, girl, hamster, lamp, lizard, maple_tree, motorcycle, mountain, oak_tree, otter, plain, poppy, possum, ray, road, sea, skunk, wardrobe
@@ -91,7 +91,7 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 6** (1): raccoon
 - **Learner 7** (1): squirrel
 
-## Predictive split (ours) [θ=0.05] — disjoint, seed 0
+## Predictive split (ours) [θ=0.05, 1 seed, lr=0.1] — disjoint, seed 0
 
 - **Learner 1** (39): apple, aquarium_fish, baby, bear, beaver, hamster, keyboard, lamp, lawn_mower, leopard, lizard, lobster, mouse, mushroom, palm_tree, pear, pine_tree, plate, poppy, raccoon, road, seal, shrew, skunk, skyscraper, snail, snake, spider, squirrel, streetcar, sunflower, table, television, tiger, tractor, train, trout, wardrobe, wolf
 - **Learner 2** (21): bed, bee, beetle, bicycle, bottle, bus, elephant, girl, house, kangaroo, maple_tree, otter, porcupine, possum, rabbit, rocket, sea, tank, telephone, tulip, worm
@@ -121,7 +121,21 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 3** (7): dinosaur, dolphin, mushroom, orange, plate, sea, tank
 - **Learner 4** (3): snail, streetcar, train
 
-## Predictive split (ours) [θ=0.05] — recurring, seed 0
+## Predictive split (ours) [isolated, θ=0.5] — disjoint, seed 0
+
+- **Learner 1** (88): apple, aquarium_fish, baby, bear, beaver, bed, bee, beetle, bicycle, bottle, bowl, boy, bridge, bus, butterfly, camel, can, castle, caterpillar, cattle, chair, chimpanzee, clock, cloud, cockroach, couch, crab, crocodile, cup, dinosaur, dolphin, elephant, flatfish, forest, fox, girl, hamster, house, kangaroo, keyboard, lamp, lawn_mower, leopard, lion, lobster, man, maple_tree, motorcycle, mountain, mushroom, oak_tree, orange, orchid, otter, palm_tree, pear, pickup_truck, pine_tree, plain, plate, poppy, possum, rabbit, raccoon, ray, road, rose, seal, shark, shrew, skunk, skyscraper, snail, snake, spider, squirrel, sunflower, table, tank, telephone, television, tractor, train, trout, turtle, wardrobe, whale, willow_tree
+- **Learner 2** (1): lizard
+- **Learner 3** (1): mouse
+- **Learner 4** (1): porcupine
+- **Learner 5** (3): rocket, wolf, woman
+- **Learner 6** (1): sea
+- **Learner 7** (1): streetcar
+- **Learner 8** (1): sweet_pepper
+- **Learner 9** (1): tiger
+- **Learner 10** (1): tulip
+- **Learner 11** (1): worm
+
+## Predictive split (ours) [θ=0.05, 1 seed, lr=0.1] — recurring, seed 0
 
 - **Learner 1** (8): apple, aquarium_fish, baby, bear, beaver, man, maple_tree, mountain
 - **Learner 2** (8): bed, bicycle, bottle, forest, hamster, house, kangaroo, motorcycle
@@ -195,7 +209,7 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 19** (1): house
 - **Learner 20** (1): kangaroo
 
-## Reactive split (DEN-style) [δ=0.3] — disjoint, seed 0
+## Reactive split (DEN-style) [δ=0.3, 1 seed, lr=0.1] — disjoint, seed 0
 
 - **Learner 1** (52): apple, aquarium_fish, baby, bear, beaver, bowl, boy, castle, caterpillar, chair, cloud, cockroach, couch, crab, cup, dinosaur, flatfish, forest, fox, house, kangaroo, keyboard, lamp, lion, lizard, lobster, maple_tree, mountain, pickup_truck, plate, poppy, possum, rabbit, raccoon, rocket, rose, seal, shark, shrew, skunk, skyscraper, snail, snake, spider, squirrel, streetcar, table, television, tiger, train, wolf, woman
 - **Learner 2** (5): bed, bee, beetle, bicycle, bottle
@@ -241,7 +255,7 @@ Coherent groups (similar classes together) are what make routing easy.
 - **Learner 19** (1): house
 - **Learner 20** (1): kangaroo
 
-## Reactive split (DEN-style) [δ=0.3] — recurring, seed 0
+## Reactive split (DEN-style) [δ=0.3, 1 seed, lr=0.1] — recurring, seed 0
 
 - **Learner 1** (13): apple, aquarium_fish, baby, bear, beaver, bowl, boy, camel, castle, elephant, house, leopard, lion
 - **Learner 2** (12): bed, bee, beetle, bicycle, bottle, cloud, couch, crab, cup, dinosaur, dolphin, lawn_mower
