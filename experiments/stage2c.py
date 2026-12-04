@@ -15,10 +15,12 @@ Two changes, aimed at the routing collapse seen in 2b:
          the learner has never seen)
    - its 100-way head also trains lightly on other learners' stored images, so a
      non-owner can say WHOSE an image is (a referral)
-   - every `refresh_every` steps, and after every split, each learner's two HEADS
-     (100-way and 'mine') are refreshed on all stored images with the features
-     frozen (--refresh-scope head). No learner's representation is ever changed
-     by another learner's classes.
+   - each learner's two HEADS (100-way and 'mine') are refreshed on all stored
+     images with the features frozen (--refresh-scope head) whenever the set of
+     classes a head has to tell apart changes: after every split, and whenever
+     classes become established (--refresh-on events, default). The old fixed
+     schedule, every N global steps, is --refresh-on steps --refresh-every N.
+     No learner's representation is ever changed by another learner's classes.
 
    Test-time routing (label-free):
        score(learner k) = P_k(mine) + mean over other learners of the
@@ -39,6 +41,8 @@ Two changes, aimed at the routing collapse seen in 2b:
      Classes split off together are grouped by whether their gradients agree.
 
 Fully task-free: nothing here uses task boundaries (no end-of-task hooks).
+(--establish epoch uses how many images of a class one pass over the data holds,
+which the epoch loop already assumes; it does not use the task boundary.)
 
     python experiments/stage2c.py --trigger predictive --arm nested_a --stream disjoint
     python experiments/stage2c.py --fake-data --epochs 2 --n-tasks 6
@@ -111,10 +115,18 @@ def patch_shuffle(x, g):
     return p.reshape(B, g, g, C, ph, pw).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H, W)
 
 
-def self_damage(x):
+def self_damage(x, grids=(2, 4)):
+    """grids: patch-grid sizes to choose from; each must divide the image side (32)."""
     if x.size(0) == 0:
         return x
-    return patch_shuffle(x, random.choice([2, 4]))
+    return patch_shuffle(x, random.choice(list(grids)))
+
+
+# The Stage 2c settings as published, before Stage 2d changed the defaults. Pass these
+# to reproduce the Stage 2c results (run_stage2b.py and tune_theta.py do).
+LEGACY_2C = ["--max-modules", "20", "--n-class-grad", "16", "--establish", "checks",
+             "--buffer", "legacy", "--refresh-on", "steps", "--refresh-every", "200",
+             "--refresh-batch", "32", "--refresh-neg", "32", "--class-order", "fixed"]
 
 
 ROUTERS = ["soft", "soft_oc", "own", "consensus", "shared", "lr", "oracle", "taskil"]
@@ -132,7 +144,7 @@ ROUTERS = ["soft", "soft_oc", "own", "consensus", "shared", "lr", "oracle", "tas
 # =============================================================================
 
 class Learner:
-    def __init__(self, uid, net, lr, parent=None, born_task=0):
+    def __init__(self, uid, net, lr, parent=None, born_task=0, hist_len=64):
         self.uid, self.net, self.lr = uid, net, lr
         self.parent, self.born_task = parent, born_task
         self.opts = [SGD(list(l.parameters()), lr=lr) for l in net.levels]
@@ -141,7 +153,11 @@ class Learner:
         self.established: set[int] = set()
         self.buffer: AnchorBuffer | None = None
         self.class_hist: dict[int, deque] = {}
-        self.hist = deque(maxlen=64)       # reactive trigger only
+        # Histories are only ever read through their last `smooth` entries and their
+        # length (>= establish_checks), so hist_len = max(smooth, establish_checks)
+        # gives exactly the same decisions as any longer history (see System.hist_len).
+        self.hist_len = hist_len
+        self.hist = deque(maxlen=hist_len)       # reactive trigger only
         self.base_acc = None
         self.born_t = 0
 
@@ -164,13 +180,20 @@ class System:
         self.gstep = 0
         self.task = 0
         self.split_log, self.event_log, self.conflicts = [], [], []
+        self.routed_sizes: list[int] = []     # stream images each learner step received
+        self.n_refresh_events = 0
+        # images of each class in one pass over the current presentation; set by main()
+        # at the start of every task, read only by --establish epoch
+        self.class_count: dict[int, int] = {}
+        self.hist_len = max(args.smooth, args.establish_checks, 1)
         self._add(build_net(arm, args.nf, device), parent=None)
 
     # ------------------------------------------------------------------ helpers
     def _add(self, net, parent, src: Learner | None = None):
         self.uid += 1
-        L = Learner(self.uid, net, self.lr, parent=parent, born_task=self.task)
-        L.buffer = AnchorBuffer(self.a.anchors_per_class, self.a.n_check)
+        L = Learner(self.uid, net, self.lr, parent=parent, born_task=self.task,
+                    hist_len=self.hist_len)
+        L.buffer = AnchorBuffer(self.a.anchors_per_class, self.a.n_check, mode=self.a.buffer)
         if src is not None:
             L.t = src.t
         L.born_t = L.t
@@ -192,13 +215,15 @@ class System:
     def prep(self, x, train):
         return self.data.prep(x, train)
 
-    def class_images(self, L, c, n):
+    def class_images(self, L, c, n=None):
+        """Stored images of class c: the replay part, or the check part if there is no
+        replay part yet. n=None (or <= 0) returns all of them."""
         x, y = L.buffer._gather([c], "replay")
         if x is None:
             x, y = L.buffer._gather([c], "check")
         if x is None:
             return None, None
-        if x.size(0) > n:
+        if n is not None and 0 < n < x.size(0):
             idx = torch.randperm(x.size(0), device=x.device)[:n]
             x, y = x[idx], y[idx]
         return x, y
@@ -370,11 +395,17 @@ class System:
     def train_batch(self, xr, yr):
         for uid, idx in self.route_train(xr, yr).items():
             ix = torch.tensor(idx, device=self.dev)
+            self.routed_sizes.append(len(idx))
             self.train_on(self.by_uid(uid), xr[ix], yr[ix])
         self.gstep += 1
-        if self.a.refresh_every and self.gstep % self.a.refresh_every == 0:
-            for L in self.learners:
-                self.refresh_fast(L)
+        if (self.a.refresh_on == "steps" and self.a.refresh_every
+                and self.gstep % self.a.refresh_every == 0):
+            self.refresh_all()
+
+    def refresh_all(self):
+        self.n_refresh_events += 1
+        for L in self.learners:
+            self.refresh_fast(L)
 
     def ownership_loss(self, L, xo_n, yo, fx, fy, heads_only=False):
         """Classification on own data + referral on foreign data + 'mine' on all three.
@@ -386,7 +417,7 @@ class System:
         if fx is not None:
             parts.append(self.prep(fx, True))
             nf = fx.size(0)
-        xd = self_damage(xo_n[: min(a.dmg, xo_n.size(0))])
+        xd = self_damage(xo_n[: min(a.dmg, xo_n.size(0))], a.dmg_grids)
         parts.append(xd)
         X = torch.cat(parts)
         if heads_only:
@@ -424,7 +455,7 @@ class System:
             p.grad = None
         loss.backward()
         fresh = [p for p in params if p.grad is not None]
-        if fresh:
+        if fresh and a.grad_clip > 0:            # --grad-clip 0 = no clipping
             torch.nn.utils.clip_grad_norm_(fresh, a.grad_clip)
         for p, g in zip(params, pending):
             if g is not None:
@@ -483,19 +514,25 @@ class System:
             L.net.eval()          # frozen features: no BN statistics drift either
         else:
             L.net.train()
+        # A refresh step has the composition of a training step, with the stream images
+        # replaced by stored ones: --batch-size own images, --neg foreign images
+        # (--refresh-batch / --refresh-neg override; the old code used 32 and 32).
+        n_own = a.refresh_batch if a.refresh_batch > 0 else a.batch_size
+        n_for = a.refresh_neg if a.refresh_neg >= 0 else a.neg
         for _ in range(a.refresh_steps):
             ox, oy = L.buffer._gather(sorted(L.classes), "replay")
             if ox is None:
                 break
-            idx = torch.randint(0, ox.size(0), (min(32, ox.size(0)),), device=ox.device)
-            fx, fy = self.foreign(L, 32)
+            idx = torch.randint(0, ox.size(0), (min(n_own, ox.size(0)),), device=ox.device)
+            fx, fy = self.foreign(L, n_for)
             loss = self.ownership_loss(L, self.prep(ox[idx], True), oy[idx], fx, fy,
                                        heads_only=heads_only)
             loss.backward()
             for i in fast_ids:
                 ps = [p for p in L.net.levels[i].parameters() if p.grad is not None]
                 if ps:
-                    torch.nn.utils.clip_grad_norm_(ps, a.grad_clip)
+                    if a.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(ps, a.grad_clip)
                     L.opts[i].step()
             for o in L.opts:
                 o.zero_grad(set_to_none=True)
@@ -530,32 +567,32 @@ class System:
             if A is not None:
                 self.conflicts.append(self.weighted_conflict(L, A, self.pending(L)))
                 for c in sorted(new):
-                    xc, yc = self.class_images(L, c, 16)
+                    xc, yc = self.class_images(L, c, a.n_class_grad)
                     if xc is None:
-                        L.class_hist.setdefault(c, deque(maxlen=64)).append(0.0)
+                        L.class_hist.setdefault(c, deque(maxlen=L.hist_len)).append(0.0)
                         continue
                     G = self.grads(L, self.prep(xc, False), yc)
                     v = self.weighted_conflict(L, A, G)
-                    h = L.class_hist.setdefault(c, deque(maxlen=64))
+                    h = L.class_hist.setdefault(c, deque(maxlen=L.hist_len))
                     h.append(v)
                     vecs[c] = self.flat_vec(L, G)
                     if len(h) >= a.smooth and float(np.mean(list(h)[-a.smooth:])) > a.theta:
                         to_split.append(c)
             else:
                 for c in new:
-                    L.class_hist.setdefault(c, deque(maxlen=64)).append(0.0)
+                    L.class_hist.setdefault(c, deque(maxlen=L.hist_len)).append(0.0)
 
         elif L.established and a.trigger == "reactive":
             acc = self.anchor_acc(L)
             drop = (L.base_acc - acc) if (acc is not None and L.base_acc is not None) else 0.0
             L.hist.append(drop)
             for c in new:
-                L.class_hist.setdefault(c, deque(maxlen=64)).append(0.0)
+                L.class_hist.setdefault(c, deque(maxlen=L.hist_len)).append(0.0)
             if len(L.hist) >= a.smooth and float(np.mean(list(L.hist)[-a.smooth:])) > a.delta:
                 to_split = sorted(new)
         else:
             for c in new:
-                L.class_hist.setdefault(c, deque(maxlen=64)).append(0.0)
+                L.class_hist.setdefault(c, deque(maxlen=L.hist_len)).append(0.0)
 
         slots = self.slots()
         if to_split and slots > 0:
@@ -566,16 +603,36 @@ class System:
                 groups = [to_split]
             return self.split(L, groups)
 
+        absorbed = False
         for c in sorted(new):
             h = L.class_hist.get(c)
-            if h is not None and len(h) >= a.establish_checks:
+            if h is not None and self.settled(L, c, h):
                 L.established.add(c)
                 L.class_hist.pop(c, None)
                 self.event_log.append(dict(task=self.task, event="absorb", uid=L.uid, cls=c))
+                absorbed = True
         if not L.new_classes:
             L.hist.clear()
             L.base_acc = None
+        if absorbed and self.a.refresh_on == "events":
+            # the classes every head must tell apart (and every learner's foreign
+            # negatives) just changed for good: recalibrate all heads once
+            self.refresh_all()
         return []
+
+    def settled(self, L, c, h):
+        """Has class c been watched long enough, without a split, to call it absorbed?
+        --establish checks: after --establish-checks checks (the Stage 2c rule).
+        --establish epoch : after one full pass over the class's images (the learner has
+            then seen every image of the class once), and at least --smooth checks,
+            so the smoothed split test has been run on it at least once."""
+        a = self.a
+        if a.establish == "checks":
+            return len(h) >= a.establish_checks
+        need = self.class_count.get(c)
+        if not need:
+            return len(h) >= a.establish_checks
+        return len(h) >= max(a.smooth, 1) and L.buffer.seen.get(c, 0) >= need
 
     def split(self, L, groups):
         """Each group becomes a child that takes the pending update. The parent
@@ -680,7 +737,7 @@ class System:
     def _fit_lr(self, Ls, X, Y, CHK):
         stats = []
         for L in Ls:
-            Fk = F.normalize(self._embed(L.net, X, 4), dim=1)          # pooled layer4
+            Fk = F.normalize(self._embed(L.net, X, self.a.lr_block), dim=1)  # default 4 = pooled layer4
             own = torch.zeros_like(Y, dtype=torch.bool)
             for c in L.classes:
                 own |= (Y == c)
@@ -803,6 +860,55 @@ class System:
 
 
 # =============================================================================
+# Checkpoint: the final system, so routing settings can be re-evaluated offline
+# =============================================================================
+
+def routed_stats(rs):
+    if not rs:
+        return None
+    return dict(mean=float(np.mean(rs)), median=float(np.median(rs)),
+                p10=float(np.percentile(rs, 10)), min=int(np.min(rs)))
+
+
+def save_system(system: "System", path: Path, order):
+    state = dict(
+        config=vars(system.a), order=order, lr=system.lr, owner=system.owner,
+        learners=[dict(uid=L.uid, parent=L.parent, born_task=L.born_task, t=L.t,
+                       classes=sorted(L.classes), established=sorted(L.established),
+                       net=L.net.state_dict(),
+                       buffer=dict(x={c: v.cpu() for c, v in L.buffer.x.items()},
+                                   seen=L.buffer.seen, seen_chk=L.buffer.seen_chk,
+                                   seen_rep=L.buffer.seen_rep))
+                  for L in system.learners])
+    torch.save(state, path)
+
+
+def load_system(path: Path, args, data, device) -> "System":
+    """Rebuild a System from save_system(). `args` may differ from the saved run in
+    evaluation-only settings (router temperature, signals, blocks, shrinkage, knn)."""
+    st = torch.load(path, map_location=device, weights_only=False)
+    cfg = st["config"]
+    arm = load_arm(cfg["arm"])
+    system = System(args, arm, data, device)
+    system.learners, system.owner, system.uid = [], {int(c): u for c, u in st["owner"].items()}, 0
+    for d in st["learners"]:
+        net = build_net(arm, cfg["nf"], device)
+        net.load_state_dict(d["net"])
+        L = Learner(d["uid"], net, system.lr, parent=d["parent"], born_task=d["born_task"],
+                    hist_len=system.hist_len)
+        L.t, L.classes, L.established = d["t"], set(d["classes"]), set(d["established"])
+        b = AnchorBuffer(cfg["anchors_per_class"], cfg["n_check"], mode=cfg.get("buffer", "split"))
+        b.x = {int(c): v.to(device) for c, v in d["buffer"]["x"].items()}
+        b.seen = {int(c): n for c, n in d["buffer"]["seen"].items()}
+        b.seen_chk = {int(c): n for c, n in d["buffer"].get("seen_chk", {}).items()}
+        b.seen_rep = {int(c): n for c, n in d["buffer"].get("seen_rep", {}).items()}
+        L.buffer = b
+        system.learners.append(L)
+        system.uid = max(system.uid, L.uid)
+    return system
+
+
+# =============================================================================
 
 def main():
     ap = argparse.ArgumentParser()
@@ -823,19 +929,42 @@ def main():
     ap.add_argument("--delta", type=float, default=0.10)
     ap.add_argument("--smooth", type=int, default=2)
     ap.add_argument("--establish-checks", type=int, default=6)
-    ap.add_argument("--max-modules", type=int, default=20, help="0 = no cap")
+    ap.add_argument("--max-modules", type=int, default=0,
+                    help="learner cap; 0 = no cap (default). Splits are per class, so the "
+                         "number of learners is bounded by the number of classes anyway")
+    ap.add_argument("--n-class-grad", type=int, default=0,
+                    help="stored images used for a new class's gradient in the predictive "
+                         "check; 0 = all of them (Stage 2c used 16)")
+    ap.add_argument("--establish", choices=["epoch", "checks"], default="epoch",
+                    help="when a class counts as absorbed: epoch = after one full pass over its "
+                         "images (and >= --smooth checks); checks = after --establish-checks "
+                         "checks (Stage 2c)")
     ap.add_argument("--child-burst", type=int, default=0,
                     help="batches after birth during which a child steps every level every batch")
     # memory
     ap.add_argument("--anchors-per-class", type=int, default=25)
     ap.add_argument("--n-check", type=int, default=5)
     ap.add_argument("--replay", type=int, default=16)
+    ap.add_argument("--buffer", choices=["split", "legacy"], default="split",
+                    help="split = check and replay are separate reservoirs (check images are "
+                         "never replayed); legacy = Stage 2c's single reservoir, which could "
+                         "overwrite check slots with replayed images")
     # ownership / routing
     ap.add_argument("--neg", type=int, default=16, help="foreign negatives per step")
     ap.add_argument("--dmg", type=int, default=8, help="self-damaged negatives per step")
     ap.add_argument("--lam-own", type=float, default=1.0)
     ap.add_argument("--lam-ref", type=float, default=0.5)
-    ap.add_argument("--refresh-every", type=int, default=200, help="global steps")
+    ap.add_argument("--dmg-grids", default="2,4",
+                    help="patch-grid sizes for self-damaged negatives (each must divide 32)")
+    ap.add_argument("--refresh-on", choices=["events", "steps"], default="events",
+                    help="events = refresh all heads whenever classes become established (and "
+                         "after every split); steps = every --refresh-every global steps (Stage 2c)")
+    ap.add_argument("--refresh-every", type=int, default=200,
+                    help="global steps between refreshes; only used with --refresh-on steps")
+    ap.add_argument("--refresh-batch", type=int, default=0,
+                    help="own stored images per refresh step; 0 = --batch-size (Stage 2c: 32)")
+    ap.add_argument("--refresh-neg", type=int, default=-1,
+                    help="foreign images per refresh step; -1 = --neg (Stage 2c: 32)")
     ap.add_argument("--refresh-steps", type=int, default=5)
     ap.add_argument("--refresh-scope", choices=["head", "fast", "none"], default="head",
                     help="head: only the two heads move during a refresh (features frozen); "
@@ -846,6 +975,9 @@ def main():
     ap.add_argument("--shared-block", type=int, default=3,
                     help="root block used as the shared space (3 = layer3, end of the medium level)")
     ap.add_argument("--shrink", type=float, default=0.2, help="covariance shrinkage, shared space")
+    ap.add_argument("--lr-block", type=int, default=4,
+                    help="block whose pooled output is each learner's space for the lr signal "
+                         "(4 = layer4, the last feature block)")
     ap.add_argument("--knn", type=int, default=5)
     ap.add_argument("--lr-temp", type=float, default=1.0)
     ap.add_argument("--evidence", choices=["ratio", "own"], default="ratio",
@@ -858,11 +990,23 @@ def main():
     ap.add_argument("--data-root", default=str(Path.home() / ".avalanche" / "data" / "cifar100"))
     ap.add_argument("--out", default=None)
     ap.add_argument("--fake-data", action="store_true")
+    ap.add_argument("--class-order", choices=["seeded", "fixed"], default="seeded",
+                    help="seeded = a random class order per seed, so results do not depend on "
+                         "one particular order; fixed = 0..99 (Stages 1-2c)")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="deterministic cuDNN kernels: bit-reproducible, somewhat slower")
+    ap.add_argument("--save-ckpt", action="store_true",
+                    help="save the final system (all learners and buffers) to final.pt, so "
+                         "routing settings can be re-evaluated without retraining")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
+    args.dmg_grids = [int(g) for g in str(args.dmg_grids).split(",") if g]
+    for g in args.dmg_grids:
+        if 32 % g:
+            raise SystemExit(f"--dmg-grids: {g} does not divide the image side 32")
 
     seed_everything(args.seed)
-    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.deterministic = bool(args.deterministic)
     torch.backends.cudnn.benchmark = False
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     arm = load_arm(args.arm)
@@ -877,7 +1021,10 @@ def main():
 
     t0 = time.time()
     data = Data(device, args.data_root, args.fake_data, args.seed)
-    tasks, test_idx = build_stream(data, args.stream, args.n_tasks, args.classes_per_task, args.seed)
+    order = (np.random.RandomState(args.seed).permutation(NUM_CLASSES).tolist()
+             if args.class_order == "seeded" else list(range(NUM_CLASSES)))
+    tasks, test_idx = build_stream(data, args.stream, args.n_tasks, args.classes_per_task,
+                                   args.seed, order=order)
     if args.val:
         test_idx = carve_validation(data, tasks, args.val_frac, args.seed)
         print(f"VALIDATION MODE: evaluating on {args.val_frac:.0%} of train; test set untouched",
@@ -893,6 +1040,8 @@ def main():
         system.task = t
         n0 = len(system.conflicts)
         idx = task["train_idx"]
+        ycnt = torch.bincount(data.ytr[idx], minlength=NUM_CLASSES).tolist()
+        system.class_count = {c: n for c, n in enumerate(ycnt) if n}
         for _ in range(args.epochs):
             perm = idx[torch.randperm(len(idx), device=device)]
             for b in range(0, len(perm), args.batch_size):
@@ -954,6 +1103,12 @@ def main():
         per_group_history=hist,            # accuracy of every task after every task, per router
         refresh_scope=args.refresh_scope, nf=args.nf,
         minutes=(time.time() - t0) / 60, fake_data=args.fake_data, val=args.val,
+        class_order=order,
+        n_refresh_events=system.n_refresh_events,
+        # stream images per learner step after routing (the global batch is split
+        # among the owners of its classes)
+        routed_batch=routed_stats(system.routed_sizes),
+        config=dict(vars(args)),           # every resolved setting
     )
     for r in routers:
         summary[f"final_acc_{r}"] = final[f"acc_{r}"]
@@ -961,6 +1116,8 @@ def main():
         summary[f"forgetting_{r}"] = forgetting(hist[r])
         summary[f"new_task_acc_{r}"] = new_task_acc(hist[r])
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    if args.save_ckpt:
+        save_system(system, out / "final.pt", order)
     print(f"\nfinal acc soft {summary['final_avg_acc']:.2f}  oracle {summary['final_acc_oracle']:.2f}  "
           f"task-IL {summary['final_acc_taskil']:.2f} (forgetting {summary['forgetting_taskil']:.2f}, "
           f"new-task {summary['new_task_acc_taskil']:.2f})  "

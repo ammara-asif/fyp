@@ -41,7 +41,11 @@ def label(d):
     if d.get("refresh_scope") == "none":
         extra.append("isolated")
     if (d.get("nf") or 20) != 20:
-        extra.append(f"nf={d['nf']}, parameter-matched")
+        # Stage 2d sizes one single network per splitting system ("..._matched_<system>_nf<N>")
+        dname = d.get("_dir", "")
+        what = (f"size-matched to {dname.split('matched_', 1)[1].rsplit('_nf', 1)[0]}"
+                if "matched_" in dname else "parameter-matched")
+        extra.append(f"nf={d['nf']}, {what}")
     if d["trigger"] == "predictive":
         extra.append(f"θ={d['theta']}")
     elif d["trigger"] == "reactive":
@@ -79,6 +83,7 @@ def load(base):
     for s in sorted(base.glob("*/seed*/summary.json")):
         d = json.loads(s.read_text())
         if d.get("stage") == "2c":
+            d["_dir"] = s.parent.parent.name
             runs.setdefault(s.parent.parent.name, []).append(d)
     for ds in runs.values():
         for d in ds:
@@ -112,6 +117,8 @@ def table(runs):
             ("routing_shared", "Shared space only"),
             ("routing_lr", "Likelihood ratio only"),
             ("params", "Params (M)"), ("anchor_kb", "Raw memory (KB)")]
+    # drop columns no run has (e.g. 'Cap hit at task' when no run had a learner cap)
+    cols = [c for c in cols if any(d.get(c[0]) is not None for ds in runs.values() for d in ds)]
     out = []
     for stream in ("disjoint", "recurring"):
         sel = [(k, v) for k, v in runs.items() if v[0]["stream"] == stream]
@@ -207,9 +214,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--tuned", action="store_true")
+    ap.add_argument("--base", default=None,
+                    help="any folder of <run>/seed*/summary.json, e.g. the Stage 2d "
+                         "final runs: <root>/final")
     args = ap.parse_args()
-    base = ROOT / "results" / ("stage2c_smoke" if args.smoke else
-                               "stage2c_tuned" if args.tuned else "stage2c")
+    base = Path(args.base) if args.base else ROOT / "results" / (
+        "stage2c_smoke" if args.smoke else "stage2c_tuned" if args.tuned else "stage2c")
     runs = load(base)
     if not runs:
         raise SystemExit(f"no Stage 2c summary.json under {base}")

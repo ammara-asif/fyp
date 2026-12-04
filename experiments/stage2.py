@@ -123,8 +123,12 @@ class Data:
         return out.permute(0, 3, 1, 2).contiguous()
 
 
-def build_stream(data: Data, kind: str, n_tasks: int, cpt: int, seed: int):
-    """Fixed class order 0..99, identical to Stage 1."""
+def build_stream(data: Data, kind: str, n_tasks: int, cpt: int, seed: int, order=None):
+    """Class order: `order` (a permutation of the 100 classes) if given, else the
+    fixed order 0..99 used by Stage 1 and Stages 2-2c. Task t takes the classes at
+    positions t*cpt .. (t+1)*cpt-1 of the order."""
+    order = list(range(NUM_CLASSES)) if order is None else [int(c) for c in order]
+    assert sorted(order) == list(range(NUM_CLASSES)), "order must be a permutation of the classes"
     rng = np.random.RandomState(seed)
     ytr = data.ytr.cpu().numpy()
     yte = data.yte.cpu().numpy()
@@ -146,7 +150,7 @@ def build_stream(data: Data, kind: str, n_tasks: int, cpt: int, seed: int):
     if kind == "disjoint":
         assert n_tasks * cpt <= NUM_CLASSES
         for t in range(n_tasks):
-            cls = list(range(t * cpt, (t + 1) * cpt))
+            cls = order[t * cpt:(t + 1) * cpt]
             tasks.append(dict(classes=cls, train_idx=idx_of(cls), group=t))
             groups[t] = cls
     elif kind == "recurring":
@@ -154,7 +158,7 @@ def build_stream(data: Data, kind: str, n_tasks: int, cpt: int, seed: int):
         assert half * cpt <= NUM_CLASSES
         for visit in (0, 1):
             for g in range(half):
-                cls = list(range(g * cpt, (g + 1) * cpt))
+                cls = order[g * cpt:(g + 1) * cpt]
                 tasks.append(dict(classes=cls, train_idx=idx_of(cls, part=visit), group=g))
                 groups[g] = cls
     else:

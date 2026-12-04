@@ -83,28 +83,60 @@ class AnchorBuffer:
     The first `n_check` slots of each class are a CHECK set: used to measure
     damage, never replayed. Replayed anchors get memorised, which would hide
     forgetting from the trigger.
+
+    mode="split" (default): the check slots and the replay slots are two separate
+        reservoirs. Once both are full, each new image is offered to the check
+        reservoir with probability n_check/k and to the replay reservoir otherwise,
+        so an image can only ever sit in one of them and the check set stays
+        held out.
+    mode="legacy": one reservoir over all k slots (Stage 2b/2c behaviour). A
+        replacement index r < n_check overwrites a check slot, so images that
+        were replayed could end up in the check set. Kept only to reproduce
+        the old results.
     """
 
-    def __init__(self, per_class: int, n_check: int):
-        self.k, self.n_check = per_class, n_check
+    def __init__(self, per_class: int, n_check: int, mode: str = "split"):
+        if mode not in ("split", "legacy"):
+            raise ValueError(mode)
+        self.k, self.n_check, self.mode = per_class, n_check, mode
         self.x: dict[int, torch.Tensor] = {}
-        self.seen: dict[int, int] = {}
+        self.seen: dict[int, int] = {}          # images of the class offered, in total
+        self.seen_chk: dict[int, int] = {}      # offered to the check reservoir (split mode)
+        self.seen_rep: dict[int, int] = {}      # offered to the replay reservoir (split mode)
 
     def add(self, x, y):
         for c in y.unique().tolist():
             xc = x[y == c]
             buf, seen = self.x.get(c), self.seen.get(c, 0)
+            s_chk, s_rep = self.seen_chk.get(c, 0), self.seen_rep.get(c, 0)
             for k in range(xc.size(0)):
                 seen += 1
                 if buf is None:
                     buf = xc[k:k + 1].clone()
+                    s_chk += 1
                 elif buf.size(0) < self.k:
+                    # fill order: check slots first, then replay slots
                     buf = torch.cat([buf, xc[k:k + 1]])
-                else:
+                    if buf.size(0) <= self.n_check:
+                        s_chk += 1
+                    else:
+                        s_rep += 1
+                elif self.mode == "legacy":
                     r = random.randrange(seen)
                     if r < self.k:
                         buf[r] = xc[k]
+                elif random.random() * self.k < self.n_check:
+                    s_chk += 1
+                    r = random.randrange(s_chk)
+                    if r < self.n_check:
+                        buf[r] = xc[k]
+                else:
+                    s_rep += 1
+                    r = random.randrange(s_rep)
+                    if r < self.k - self.n_check:
+                        buf[self.n_check + r] = xc[k]
             self.x[c], self.seen[c] = buf, seen
+            self.seen_chk[c], self.seen_rep[c] = s_chk, s_rep
 
     def _gather(self, classes, part):
         xs, ys = [], []
@@ -141,11 +173,13 @@ class AnchorBuffer:
         return torch.cat(xs), torch.cat(ys)
 
     def restrict(self, classes):
-        nb = AnchorBuffer(self.k, self.n_check)
+        nb = AnchorBuffer(self.k, self.n_check, self.mode)
         for c in classes:
             if c in self.x:
                 nb.x[c] = self.x[c].clone()
                 nb.seen[c] = self.seen[c]
+                nb.seen_chk[c] = self.seen_chk.get(c, 0)
+                nb.seen_rep[c] = self.seen_rep.get(c, 0)
         return nb
 
     def nbytes(self):
@@ -229,7 +263,7 @@ class System:
     def _add(self, net, parent, src: Learner | None = None):
         self.uid += 1
         L = Learner(self.uid, net, self.lr, parent=parent, born_task=self.task)
-        L.buffer = AnchorBuffer(self.a.anchors_per_class, self.a.n_check)
+        L.buffer = AnchorBuffer(self.a.anchors_per_class, self.a.n_check, mode="legacy")  # Stage 2b: frozen as published
         if src is not None:
             L.t = src.t
         self.learners.append(L)

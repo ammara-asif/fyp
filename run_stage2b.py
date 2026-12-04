@@ -160,6 +160,11 @@ def main():
     SYSTEM = args.system
 
     extra = []
+    if SYSTEM == "c":
+        # stage2c.py's defaults are now the Stage 2d ones; this launcher reproduces Stage 2c
+        sys.path.insert(0, str(ROOT / "experiments"))
+        from stage2c import LEGACY_2C
+        extra += LEGACY_2C
     if args.epochs:
         extra += ["--epochs", str(args.epochs)]
     if args.max_modules is not None:

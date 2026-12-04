@@ -126,6 +126,12 @@ def main():
     if args.smoke:
         extra = ["--fake-data", "--n-tasks", "6", "--epochs", "2"]
         args.force = True
+    if SYSTEM == "c":
+        # stage2c.py's defaults are now the Stage 2d ones; this script reproduces Stage 2c
+        # tuning. Stage 2d tuning is experiments/stage2d_protocol.py.
+        sys.path.insert(0, str(ROOT / "experiments"))
+        from stage2c import LEGACY_2C
+        extra = LEGACY_2C + extra
 
     if not args.collect_only:
         q = Queue()
